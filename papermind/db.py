@@ -89,7 +89,7 @@ def add_paper(con, exam, area, year, title, filename, questions) -> int:
     return pid
 
 
-def questions(con, area=None, exam=None) -> list[dict]:
+def questions(con, area=None, exam=None, *, paper_ids: list[int] | None = None) -> list[dict]:
     sql = """SELECT q.*, p.year, p.exam, p.area, p.title FROM questions q
              JOIN papers p ON p.id = q.paper_id WHERE 1=1"""
     args = []
@@ -99,6 +99,9 @@ def questions(con, area=None, exam=None) -> list[dict]:
     if exam:
         sql += " AND p.exam = ?"
         args.append(exam)
+    if paper_ids is not None:
+        sql += " AND p.id IN (SELECT value FROM json_each(?))"
+        args.append(json.dumps(paper_ids))
     rows = [dict(r) for r in con.execute(sql + " ORDER BY p.year, q.id", args)]
     for r in rows:
         r["options"] = json.loads(r["options"]) if r["options"] else []

@@ -7,7 +7,7 @@ from pathlib import Path
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from papermind import db, generate, ingest, llm, nlp
 from papermind.analysis import analyze
@@ -86,12 +86,27 @@ def analysis(area: str, unit: str | None = None):
 class GenerateIn(BaseModel):
     request: str  # e.g. "Give me a mid-sem paper for Operating Systems"
     seed: int | None = None
+    paper_ids: list[int] | None = Field(default=None, min_length=1)
 
 
 @app.post("/api/generate")
 def generate_paper(body: GenerateIn):
-    req = generate.parse_request(body.request, nlp.areas())
-    paper = generate.generate_paper(req, db.questions(con, req.area), seed=body.seed)
+    if body.paper_ids is None:
+        req = generate.parse_request(body.request, nlp.areas())
+        paper = generate.generate_paper(req, db.questions(con, req.area), seed=body.seed)
+    else:
+        rows = db.questions(con, paper_ids=body.paper_ids)
+        if {row["paper_id"] for row in rows} != set(body.paper_ids):
+            raise HTTPException(422, "One or more selected papers are missing or have no questions. Update your selection in Configure.")
+        areas = {row["area"] for row in rows}
+        if len(areas) != 1:
+            raise HTTPException(422, "Select past papers from one exam area.")
+        req = generate.parse_request(body.request, nlp.areas(), area=areas.pop())
+        try:
+            paper = generate.generate_paper(req, rows, seed=body.seed, selected_only=True)
+        except generate.SelectionError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        paper["source_paper_ids"] = list(dict.fromkeys(body.paper_ids))
     paper["id"] = con.execute("INSERT INTO generated (request, paper) VALUES (?, ?)", (body.request, json.dumps(paper))).lastrowid
     con.commit()
     return paper

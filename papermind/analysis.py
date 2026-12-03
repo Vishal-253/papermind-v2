@@ -58,7 +58,8 @@ def analyze(rows: list[dict]) -> dict:
             {
                 "unit": t["unit"], "topic": name[1], "questions": t["count"],
                 "avg_marks_per_paper": round(t["marks"] / n_papers, 2),
-                "years_seen": len(t["years"]), "of_years": len(years), "last_seen": max(t["years"]),
+                "years_seen": len(t["years"]), "of_years": len(years),
+                "last_seen": max((year for year in t["years"] if year is not None), default=None),
                 "hot_score": round(100 * t["hot"] / max_hot, 1),
             }
             for name, t in topic.items()

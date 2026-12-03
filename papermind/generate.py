@@ -22,6 +22,10 @@ from papermind.nlp import BLOOM_LEVELS, similarity, syllabus
 ExamType = Literal["GATE", "MIDSEM", "ENDSEM", "PRACTICE"]
 
 
+class SelectionError(ValueError):
+    """The selected papers cannot support the requested scope."""
+
+
 class ExamRequest(BaseModel):
     area: str = Field(description="syllabus key, e.g. gate_cs, gate_da, mathematics_ii")
     exam: ExamType = "GATE"
@@ -55,9 +59,9 @@ ALIASES = {
 }
 
 
-def parse_request_offline(text: str) -> ExamRequest:
+def parse_request_offline(text: str, *, area: str | None = None) -> ExamRequest:
     t = text.lower()
-    area = "gate_da" if re.search(r"\bda\b|data science", t) else "mathematics_ii" if re.search(r"math(ematics)?[\s-]*(ii|2)\b", t) else "gate_cs"
+    area = area or ("gate_da" if re.search(r"\bda\b|data science", t) else "mathematics_ii" if re.search(r"math(ematics)?[\s-]*(ii|2)\b", t) else "gate_cs")
     exam = "MIDSEM" if re.search(r"mid[\s-]?sem|mid[\s-]?term", t) else "ENDSEM" if re.search(r"end[\s-]?sem|end[\s-]?term|final", t) else \
         "PRACTICE" if re.search(r"practice|quiz|set of|\d+\s*questions", t) else "GATE"
     unit_names = [u["unit_name"] for u in syllabus(area)["units"]]
@@ -69,9 +73,11 @@ def parse_request_offline(text: str) -> ExamRequest:
     return ExamRequest(area=area, exam=exam, units=units, num_questions=int(n.group(1)) if n else None, difficulty=diff)
 
 
-def parse_request(text: str, areas: list[str]) -> ExamRequest:
+def parse_request(text: str, areas: list[str], *, area: str | None = None) -> ExamRequest:
     if not llm.available():
-        return parse_request_offline(text)
+        return parse_request_offline(text, area=area)
+    if area is not None:
+        areas = [area]
     catalogue = "\n".join(f"{a}:\n" + "\n".join(f"  {u['unit_name']}: " + " | ".join(u["topics"]) for u in syllabus(a)["units"]) for a in areas)
     try:
         req = llm.generate(
@@ -82,15 +88,17 @@ def parse_request(text: str, areas: list[str]) -> ExamRequest:
             "fill topics only when the student names specific topics (e.g. 'deadlock').",
             ExamRequest, temperature=0, think="MINIMAL", bulk=True,
         )
+        if area is not None:
+            req.area = area
         valid = {u["unit_name"] for u in syllabus(req.area)["units"]} if req.area in areas else set()
         if not valid:
-            return parse_request_offline(text)
+            return parse_request_offline(text, area=area)
         req.units = [u for u in req.units if u in valid]
         all_topics = {t for u in syllabus(req.area)["units"] for t in u["topics"]}
         req.topics = [t for t in req.topics if t in all_topics]
         return req
     except Exception:
-        return parse_request_offline(text)
+        return parse_request_offline(text, area=area)
 
 
 # ---------- 2. blueprint: the slots a paper must fill ----------
@@ -103,7 +111,7 @@ def blueprint(req: ExamRequest, rows: list[dict]) -> dict:
         sub_sec = "DA" if req.area == "gate_da" else "CS"
         sub = []
         for marks, n_total in ((1.0, 25), (2.0, 30)):
-            mix = {p["qtype"]: p["avg_count"] for p in pattern if p["section"] != "GA" and p["marks"] == marks}
+            mix = {p["qtype"]: p["avg_count"] for p in pattern if p["section"] != "GA" and p["marks"] == marks and p["qtype"] in ("MCQ", "MSQ", "NAT")}
             mix = mix or {"MCQ": 0.6 * n_total, "MSQ": 0.15 * n_total, "NAT": 0.25 * n_total}
             counts = _round_to_total(mix, n_total)
             sub += [(sub_sec, marks, t, c) for t, c in counts.items()]
@@ -171,19 +179,34 @@ def scope(req: ExamRequest) -> list[tuple[str, str]]:
     return pairs
 
 
-def plan(req: ExamRequest, bp: dict, stats: dict, seed: int | None = None) -> None:
+def plan(req: ExamRequest, bp: dict, stats: dict, seed: int | None = None, *,
+         selected_rows: list[dict] | None = None) -> None:
     """Attach unit/topic/bloom to every slot by sampling topics in proportion to historical hotness."""
     rng = random.Random(seed)
     hot = {(t["unit"], t["topic"]): t["hot_score"] for t in stats.get("topics", [])}
-    ga_topics = [(u["unit_name"], t) for u in syllabus(req.area)["units"] if u["unit_number"] == 0 for t in u["topics"]]
-    pool = scope(req)
+    if selected_rows is None:
+        ga_topics = [(u["unit_name"], t) for u in syllabus(req.area)["units"] if u["unit_number"] == 0 for t in u["topics"]]
+        pool = scope(req)
+    else:
+        ga_topics = list(dict.fromkeys((r["unit"], r["topic"]) for r in selected_rows if r["section"] == "GA"))
+        pool = list(dict.fromkeys(
+            (r["unit"], r["topic"]) for r in selected_rows
+            if (req.exam != "GATE" or r["section"] != "GA") and (not req.units or r["unit"] in req.units)
+            and (not req.topics or r["topic"] in req.topics)
+        ))
+        if not pool and (not ga_topics or req.exam != "GATE" or req.units or req.topics):
+            raise SelectionError("The selected papers have no questions for this focus. Change your request or select other papers.")
     weights = {p: hot.get(p, 0) + 10 for p in pool}  # +10: unseen syllabus topics still appear sometimes
     blooms = stats.get("blooms_pct") or {"Apply": 40, "Analyze": 30, "Understand": 20, "Remember": 10}
     for sec in bp["sections"]:
         for s in sec["slots"]:
             if s["section"] == "GA":
+                if selected_rows is not None and not ga_topics:
+                    continue
                 s["unit"], s["topic"] = rng.choice(ga_topics)
             else:
+                if selected_rows is not None and not weights:
+                    continue
                 keys = list(weights)
                 s["unit"], s["topic"] = rng.choices(keys, [weights[k] for k in keys])[0]
                 weights[(s["unit"], s["topic"])] *= 0.5  # spread coverage
@@ -214,9 +237,9 @@ SYSTEM = (
 
 
 def exemplars(slot: dict, rows: list[dict], k: int = 3) -> list[str]:
-    same = [r for r in rows if r["topic"] == slot["topic"]]
+    same = [r for r in rows if (r["unit"], r["topic"]) == (slot["unit"], slot["topic"])]
     same.sort(key=lambda r: (r["qtype"] != slot["qtype"], -(r["year"] or 0)))
-    return [f"[{r['title']}, {r['qtype']}, {r['marks']:g}m] {r['text'][:500]} {' '.join(r['options'])[:200]}" for r in same[:k]]
+    return [f"[{r['title']}, {r['qtype']}, {r['marks'] or 0:g}m] {r['text'][:500]} {' '.join(r['options'])[:200]}" for r in same[:k]]
 
 
 def _llm_fill(req: ExamRequest, slots: list[dict], rows: list[dict], avoid_note: str = "") -> dict[int, GenQuestion]:
@@ -293,13 +316,18 @@ def verify(items: list[tuple[int, dict, str]]) -> set[int]:
 
 
 # ---------- 6. assemble ----------
-def generate_paper(req: ExamRequest, rows: list[dict], seed: int | None = None, novelty_threshold: float = 0.8) -> dict:
+def generate_paper(req: ExamRequest, rows: list[dict], seed: int | None = None,
+                   novelty_threshold: float = 0.8, *, selected_only: bool = False) -> dict:
+    if selected_only:
+        rows = [r | {"unit": r["unit"] or "Unlabelled", "topic": r["topic"] or "Unlabelled"} for r in rows]
     stats = analysis.analyze(rows) if rows else {}
     bp = blueprint(req, rows)
-    plan(req, bp, stats, seed)
+    plan(req, bp, stats, seed, selected_rows=rows if selected_only else None)
     slots = [s for sec in bp["sections"] for s in sec["slots"]]
     for i, s in enumerate(slots, 1):
         s["i"] = i
+    slots_by_id = {s["i"]: s for s in slots if "topic" in s}
+    slots = list(slots_by_id.values())
     corpus = [_full(r) for r in rows]
     use_llm = llm.available()
     filled: dict[int, dict] = {}
@@ -333,7 +361,7 @@ def generate_paper(req: ExamRequest, rows: list[dict], seed: int | None = None, 
                 try:
                     got = _llm_fill(req, [s for s in slots if s["i"] in redo], rows, note)
                     for i in redo:
-                        if (q := got.get(i)) and not _check(q, slots[i - 1]["qtype"]):
+                        if (q := got.get(i)) and not _check(q, slots_by_id[i]["qtype"]):
                             filled[i] = q.model_dump() | {"source": "generated"}
                 except Exception:
                     pass
@@ -375,7 +403,7 @@ def generate_paper(req: ExamRequest, rows: list[dict], seed: int | None = None, 
     for s in slots:
         if s["i"] in filled:
             continue
-        if pyq := _pick_pyq(s, rows, used):
+        if pyq := _pick_pyq(s, rows, used, selected_only=selected_only):
             used.add(pyq["id"])
             filled[s["i"]] = {"text": pyq["text"], "options": pyq["options"], "answer": pyq["answer"] or "",
                               "explanation": "", "source": "pyq", "ref": f"{pyq['title']} Q{pyq['qno']}"}
@@ -405,8 +433,12 @@ def _full(q: dict) -> str:
     return f"{q['text']} {' '.join(q.get('options') or [])}"
 
 
-def _pick_pyq(slot: dict, rows: list[dict], used: set) -> dict | None:
-    cands = [r for r in rows if r["id"] not in used and (slot["section"] == "GA") == (r["section"] == "GA")]
+def _pick_pyq(slot: dict, rows: list[dict], used: set, *, selected_only: bool = False) -> dict | None:
+    cands = [r for r in rows if r["id"] not in used]
+    if selected_only:
+        cands = [r for r in cands if (r["unit"], r["topic"], r["qtype"]) == (slot["unit"], slot["topic"], slot["qtype"])]
+    else:
+        cands = [r for r in cands if (slot["section"] == "GA") == (r["section"] == "GA")]
     score = lambda r: (r["topic"] == slot["topic"]) * 4 + (r["unit"] == slot["unit"]) * 2 + (r["qtype"] == slot["qtype"]) + (r["marks"] == slot["marks"])  # noqa: E731
     best = max(cands, key=lambda r: (score(r), r["year"] or 0), default=None)
     return best if best and score(best) >= 2 else None

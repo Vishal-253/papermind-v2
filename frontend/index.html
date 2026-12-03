@@ -57,6 +57,11 @@ button:disabled { opacity: .55; cursor: progress; }
 .status { font-size: 14px; color: var(--text-2); margin: 10px 0; min-height: 1.5em; }
 .err { color: var(--bad); }
 h2 { font-size: 16px; margin: 0 0 12px; }
+.source-config { margin-top: 12px; }
+.source-config summary { cursor: pointer; width: fit-content; }
+.source-options { margin-top: 10px; }
+.source-list { display: grid; max-height: 15rem; overflow-y: auto; margin-top: 8px; }
+.source-list label { display: flex; align-items: baseline; gap: 8px; padding: 6px 4px; border-bottom: 1px solid var(--line); }
 /* paper */
 .paper-head { text-align: center; border-bottom: 2px solid var(--text); padding-bottom: 10px; margin-bottom: 14px; }
 .paper-head h3 { margin: 0 0 4px; font-size: 20px; }
@@ -129,6 +134,15 @@ table.data td { border-bottom: 1px solid var(--line); padding: 6px 4px; vertical
         <span class="chip">Mid-sem paper for DBMS</span>
         <span class="chip">End-sem paper for Mathematics-II</span>
       </div>
+      <details class="source-config" id="source-config">
+        <summary>Configure <span class="muted" id="source-summary">· All papers in the requested area</span></summary>
+        <label class="row source-options"><input id="source-custom" type="checkbox"> Use selected past papers only</label>
+        <div id="source-picker" class="source-options" hidden>
+          <label class="row">Exam area <select id="source-area"></select></label>
+          <div class="muted" id="source-status" role="status"></div>
+          <div class="source-list" id="source-list" role="group" aria-label="Past papers"></div>
+        </div>
+      </details>
       <div class="status" id="gen-status" aria-live="polite"></div>
     </div>
     <div id="paper-wrap" hidden>
@@ -244,14 +258,83 @@ document.addEventListener("mousemove", (e) => {
 });
 
 // ---------- generate ----------
-let timer;
+let sourcePapers = [];
+let sourceLoading = false;
+const selectedPapers = new Set();
+function updateSourceSummary() {
+  $("#source-summary").textContent = $("#source-custom").checked
+    ? `· ${selectedPapers.size} selected` : "· All papers in the requested area";
+}
+function renderSourcePapers() {
+  const list = $("#source-list");
+  list.replaceChildren();
+  for (const paper of sourcePapers.filter((p) => p.area === $("#source-area").value)) {
+    const label = document.createElement("label");
+    const check = document.createElement("input");
+    check.type = "checkbox";
+    check.checked = selectedPapers.has(paper.id);
+    check.onchange = () => {
+      if (check.checked) selectedPapers.add(paper.id);
+      else selectedPapers.delete(paper.id);
+      updateSourceSummary();
+    };
+    const name = document.createElement("span");
+    name.textContent = `${paper.title || paper.filename || "Paper " + paper.id} · ${paper.exam} · ${paper.questions} questions`;
+    label.append(check, name);
+    list.append(label);
+  }
+}
+async function loadSourcePapers() {
+  if (sourceLoading) return;
+  sourceLoading = true;
+  $("#source-status").textContent = "Loading past papers…";
+  try {
+    sourcePapers = (await api("/api/papers")).filter((paper) => paper.questions > 0);
+    const area = $("#source-area"), previous = area.value;
+    const areas = [...new Set(sourcePapers.map((p) => p.area))];
+    area.replaceChildren(...areas.map((a) => new Option(areaName(a), a)));
+    if (areas.includes(previous)) area.value = previous;
+    const available = new Set(sourcePapers.filter((p) => p.area === area.value).map((p) => p.id));
+    for (const id of selectedPapers) {
+      if (!available.has(id)) selectedPapers.delete(id);
+    }
+    updateSourceSummary();
+    renderSourcePapers();
+    $("#source-status").textContent = areas.length ? "" : "No past papers with questions are available.";
+  } catch (err) {
+    $("#source-status").textContent = "Could not load past papers. Toggle the option to retry.";
+  } finally {
+    sourceLoading = false;
+  }
+}
+$("#source-custom").onchange = () => {
+  $("#source-picker").hidden = !$("#source-custom").checked;
+  updateSourceSummary();
+  if ($("#source-custom").checked) loadSourcePapers();
+};
+$("#source-area").onchange = () => {
+  selectedPapers.clear();
+  updateSourceSummary();
+  renderSourcePapers();
+};
 $("#gen-form").onsubmit = async (e) => {
   e.preventDefault();
   const btn = $("#gen-btn"), status = $("#gen-status"), t0 = Date.now();
+  if (btn.disabled) return;
+  const payload = { request: $("#gen-q").value };
+  if ($("#source-custom").checked) {
+    if (!selectedPapers.size) {
+      $("#source-config").open = true;
+      status.textContent = "Select at least one past paper in Configure.";
+      status.className = "status err";
+      return;
+    }
+    payload.paper_ids = [...selectedPapers];
+  }
   btn.disabled = true; status.className = "status";
-  timer = setInterval(() => status.textContent = `Planning topics from past papers and writing questions… ${Math.round((Date.now() - t0) / 1000)}s (a full mock takes ~3 min)`, 500);
+  const timer = setInterval(() => status.textContent = `Planning topics from past papers and writing questions… ${Math.round((Date.now() - t0) / 1000)}s (a full mock takes ~3 min)`, 500);
   try {
-    const p = await api("/api/generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ request: $("#gen-q").value }) });
+    const p = await api("/api/generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
     renderPaper(p); status.textContent = "";
   } catch (err) { status.textContent = "Failed: " + err.message; status.className = "status err"; }
   clearInterval(timer); btn.disabled = false;
@@ -275,7 +358,8 @@ function renderPaper(p) {
     }
   }
   $("#paper").innerHTML = h; typeset($("#paper"));
-  $("#paper-by").textContent = "Written by " + p.generated_by;
+  $("#paper-by").textContent = "Written by " + p.generated_by +
+    (p.source_paper_ids ? ` · ${p.source_paper_ids.length} selected source paper${p.source_paper_ids.length === 1 ? "" : "s"}` : "");
   const v = p.validation;
   const items = [["Questions", v.questions], ["Marks check", v.marks_ok ? "✓ " + v.attemptable_marks : "✗ " + v.attemptable_marks],
     ["Generated", v.generated], ["From past papers", v.from_past_papers], ["Keys fixed by re-solve", v.keys_failed_verification ?? 0],
@@ -366,6 +450,7 @@ $("#up-form").onsubmit = async (e) => {
   try {
     const r = await api("/api/papers", { method: "POST", body: fd });
     $("#up-status").textContent = `Added ${r.questions} questions (read via ${r.method}).`; loadPapers();
+    if ($("#source-custom").checked) loadSourcePapers();
   } catch (err) { $("#up-status").textContent = "Failed: " + err.message; $("#up-status").className = "status err"; }
   $("#up-btn").disabled = false;
 };

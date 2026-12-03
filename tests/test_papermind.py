@@ -43,3 +43,81 @@ def test_pipeline(monkeypatch):
     paper = generate.generate_paper(req, rows, seed=0)  # offline: filled from past questions
     assert paper["total_marks"] == 30 and paper["validation"]["questions"] == "4/10"  # shortfall is reported, not hidden
     assert not paper["validation"]["marks_ok"]
+
+
+def test_generate_from_selected_papers(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    from pydantic import ValidationError
+
+    from papermind import app, db
+
+    monkeypatch.setattr("papermind.config.GEMINI_API_KEY", "")
+    con = db.connect(":memory:")
+    monkeypatch.setattr(app, "con", con)
+    question = {
+        "qno": "1", "qtype": "MCQ", "marks": 2, "section": "CS", "answer": "A",
+        "options": ["(A) One", "(B) Two", "(C) Three", "(D) Four"], "bloom": "Apply",
+    }
+    selected = db.add_paper(con, "GATE", "gate_cs", 2024, "Selected paper", "selected.pdf", [
+        question | {"text": "A question on virtual memory from the selected paper", "unit": "Operating System",
+                    "topic": "Memory management and virtual memory: paging, page replacement"},
+    ])
+    excluded = db.add_paper(con, "GATE", "gate_cs", None, "Excluded paper", "excluded.pdf", [
+        question | {"text": "An excluded question on virtual memory", "unit": "Operating System",
+                    "topic": "Memory management and virtual memory: paging, page replacement"},
+        question | {"qno": "2", "text": "An excluded question on SQL", "unit": "Databases", "topic": "SQL"},
+    ])
+    other_area = db.add_paper(con, "GATE", "gate_da", 2024, "DA paper", "da.pdf", [
+        question | {"text": "A DA question", "unit": "Linear Algebra", "topic": "Vectors"},
+    ])
+    empty_paper = db.add_paper(con, "GATE", "gate_cs", 2024, "Empty paper", "empty.pdf", [])
+
+    seen = []
+    analyze = analysis.analyze
+
+    def capture_analysis(rows):
+        seen.append({row["paper_id"] for row in rows})
+        return analyze(rows)
+
+    monkeypatch.setattr(analysis, "analyze", capture_analysis)
+    result = app.generate_paper(app.GenerateIn(request="set of 1 qs", paper_ids=[selected], seed=1))
+    assert seen == [{selected}]
+    assert result["source_paper_ids"] == [selected]
+    assert app.generated_one(result["id"])["source_paper_ids"] == [selected]
+    [question] = result["sections"][0]["questions"]
+    assert "selected paper" in question["text"]
+    assert question["unit"] == "Operating System"
+    assert question["ref"] == "Selected paper Q1"
+
+    with monkeypatch.context() as mock:
+        mock.setattr("papermind.config.GEMINI_API_KEY", "test-only")
+
+        prompts = []
+
+        def fake_model(prompt, schema, **kwargs):
+            if schema is generate.ExamRequest:
+                return generate.ExamRequest(area="gate_cs", exam="PRACTICE", num_questions=1)
+            assert schema is generate.GenBatch
+            prompts.append(prompt)
+            return generate.GenBatch(questions=[])
+
+        mock.setattr("papermind.llm.generate", fake_model)
+        result = app.generate_paper(app.GenerateIn(request="set of 1 qs", paper_ids=[selected], seed=1))
+        assert result["validation"]["from_past_papers"] == 1
+        assert len(prompts) == 1 and "Selected paper" in prompts[0]
+        assert "Excluded paper" not in prompts[0] and "SQL" not in prompts[0]
+        assert seen[-1] == {selected}
+
+    app.generate_paper(app.GenerateIn(request="4 questions practice set", seed=1))
+    assert seen[-1] == {selected, excluded}
+
+    for bad_ids in ([9999], [empty_paper], [selected, other_area]):
+        with pytest.raises(HTTPException) as exc_info:
+            app.generate_paper(app.GenerateIn(request="set of 1 qs", paper_ids=bad_ids))
+        assert exc_info.value.status_code == 422
+    with pytest.raises(ValidationError):
+        app.GenerateIn(request="set of 1 qs", paper_ids=[])
+    with pytest.raises(HTTPException) as exc_info:
+        app.generate_paper(app.GenerateIn(request="DBMS practice", paper_ids=[selected]))
+    assert exc_info.value.status_code == 422
