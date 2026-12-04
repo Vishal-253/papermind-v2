@@ -16,7 +16,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from papermind import analysis, config, llm
+from papermind import analysis, llm
 from papermind.nlp import BLOOM_LEVELS, similarity, syllabus
 
 ExamType = Literal["GATE", "MIDSEM", "ENDSEM", "PRACTICE"]
@@ -421,7 +421,7 @@ def generate_paper(req: ExamRequest, rows: list[dict], seed: int | None = None,
 
     paper = {
         "title": bp["title"], "exam": req.exam, "area": req.area, "duration_min": bp["duration_min"], "total_marks": bp["total_marks"],
-        "request": req.model_dump(), "generated_by": config.GEMINI_MODEL if use_llm else "offline (past questions)",
+        "request": req.model_dump(), "generated_by": llm.model_name() if use_llm else "offline (past questions)",
         "sections": sections,
     }
     paper["validation"] = validate(paper, bp, corpus, novelty_threshold) | {"keys_failed_verification": verified_fixed}

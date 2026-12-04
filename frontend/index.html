@@ -458,7 +458,7 @@ $("#up-form").onsubmit = async (e) => {
 // ---------- boot ----------
 window.addEventListener("load", async () => {
   const h = await api("/api/health").catch(() => ({ areas: [], llm: false }));
-  $("#llm").textContent = h.llm ? "Gemini connected" : "Offline mode: papers built from past questions";
+  $("#llm").textContent = h.llm ? `${h.provider || "Gemini"} configured` : "Offline mode: papers built from past questions";
   const opts = h.areas.map((a) => `<option value="${a}">${esc(areaName(a))}</option>`).join("");
   $("#ins-area").innerHTML = opts; $("#up-area").innerHTML = opts;
   // deep links: #insights, ?paper=12 (&answers=1), ?student=name

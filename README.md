@@ -95,6 +95,13 @@ start, no persistent disk: uploads/chats/progress reset on restart; the prebuilt
 Step-by-step: push to GitHub → render.com → New → Web Service → connect the repo → Language **Docker**,
 Instance type **Free** → add env var `GEMINI_API_KEY` → Deploy.
 
+### Use Groq on Render
+
+In the Render service's **Environment** settings, add `LLM_PROVIDER=groq` and `GROQ_API_KEY`,
+then save and deploy. The default Groq model is `qwen/qwen3.8-27b`. If you set `GROQ_MODEL`,
+choose a model with JSON mode, tool calls, and vision to support all features. Local runs keep
+using Gemini unless you set `LLM_PROVIDER=groq` locally.
+
 ## Tests
 
 `.venv/bin/python -m pytest -q tests`  (offline, no API key needed)

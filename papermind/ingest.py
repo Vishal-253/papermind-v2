@@ -281,7 +281,7 @@ VISION_PROMPT = (
 
 def vision_extract(pdf_path, gate: bool = False) -> list[dict]:
     if not llm.available():
-        raise llm.LLMUnavailable(f"{Path(pdf_path).name} has no usable text layer; set GEMINI_API_KEY to OCR it with Gemini.")
+        raise llm.LLMUnavailable(f"{Path(pdf_path).name} has no usable text layer; set {llm.key_name()} to OCR it with {llm.provider_name()}.")
     from concurrent.futures import ThreadPoolExecutor
 
     with fitz.open(pdf_path) as doc:
@@ -353,7 +353,7 @@ def ingest_any(path: Path | list[Path], area: str, exam: str, year: int | None, 
             ocr = True
         except ImportError:  # not macOS (e.g. the deployed server): let Gemini read the page images
             qs = vision_extract(pdf)
-            return _finish(qs, area, exam, year, title or paths[0].stem, "gemini vision")
+            return _finish(qs, area, exam, year, title or paths[0].stem, f"{llm.provider_name().lower()} vision")
 
     qs = parse_gate_paper(pages, ocr=ocr)
     method = f"{source} + GATE parser"
@@ -366,7 +366,7 @@ def ingest_any(path: Path | list[Path], area: str, exam: str, year: int | None, 
             with ThreadPoolExecutor(4) as pool:
                 parts = list(pool.map(lambda c: llm.generate(STRUCTURE_PROMPT + c, _QPage, temperature=0, think="LOW", bulk=True), chunks))
             qs = [q.model_dump() | {"has_figure": int(q.has_figure)} for p in parts for q in p.questions]
-            method = f"{source} + Gemini structuring (formats: {', '.join(sorted({t for p in parts for t in p.qtypes_seen}))})"
+            method = f"{source} + {llm.provider_name()} structuring (formats: {', '.join(sorted({t for p in parts for t in p.qtypes_seen}))})"
         else:
             qs, method = parse_university_paper(pages), f"{source} + heuristic segmenter"
     return _finish(qs, area, exam, year, title or paths[0].stem, method)

@@ -1,4 +1,4 @@
-"""Thin Gemini wrapper: structured JSON out, optional images in."""
+"""Provider selection and structured model calls."""
 import threading
 import time
 
@@ -12,7 +12,19 @@ class LLMUnavailable(RuntimeError):
 
 
 def available() -> bool:
-    return bool(config.GEMINI_API_KEY)
+    return bool(config.GROQ_API_KEY if config.LLM_PROVIDER == "groq" else config.GEMINI_API_KEY)
+
+
+def provider_name() -> str:
+    return "Groq" if config.LLM_PROVIDER == "groq" else "Gemini"
+
+
+def key_name() -> str:
+    return f"{provider_name().upper()}_API_KEY"
+
+
+def model_name() -> str:
+    return config.GROQ_MODEL if config.LLM_PROVIDER == "groq" else config.GEMINI_MODEL
 
 
 _local = threading.local()  # one client per thread: a shared client gets closed under concurrent use
@@ -41,9 +53,16 @@ def provider_error(error: errors.APIError) -> LLMUnavailable:
 
 def generate(prompt: str, schema, *, system: str = "", images: list[bytes] = (), temperature: float = 0.7,
              think: str = "MEDIUM", bulk: bool = False):
-    """Return an instance of `schema` (a pydantic model) parsed from Gemini's JSON reply.
+    """Return an instance of `schema` parsed from the provider's JSON reply.
     bulk=True routes high-volume work (transcription, labelling) to the cheap model chain.
     think: MINIMAL/LOW for transcription and labelling, MEDIUM/HIGH when answers must be worked out."""
+    if not available():
+        raise LLMUnavailable(f"Set {key_name()} to enable generative features.")
+    if config.LLM_PROVIDER == "groq":
+        from papermind import groq_provider
+
+        return groq_provider.generate(prompt, schema, system=system, images=images, temperature=temperature, think=think)
+
     chain = [m for m in (config.BULK_MODELS if bulk else config.GEN_MODELS) if m not in _exhausted]
     last = None
     for model in chain:
@@ -63,8 +82,6 @@ def generate(prompt: str, schema, *, system: str = "", images: list[bytes] = (),
 
 
 def _call(model, prompt, schema, system, images, temperature, think):
-    if not available():
-        raise LLMUnavailable("Set GEMINI_API_KEY in .env to enable generative features.")
     from google.genai import types
 
     if "lite" in model and think in ("MEDIUM", "HIGH", "XHIGH"):

@@ -7,6 +7,11 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini").strip().lower() or "gemini"
+if LLM_PROVIDER not in {"gemini", "groq"}:
+    raise ValueError("LLM_PROVIDER must be gemini or groq.")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "").strip() or "qwen/qwen3.8-27b"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 

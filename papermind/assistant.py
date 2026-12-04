@@ -1,5 +1,5 @@
 """
-Personal study assistant: a Gemini agent whose tools are PaperMind's own NLP + GenAI functions.
+Personal study assistant: an AI agent whose tools are PaperMind's own NLP + GenAI functions.
 
 It answers from data (weightage, hot topics, past questions), sets practice questions, checks answers against
 the generated key, and records every graded attempt so advice is personalised: priority = how much a topic
@@ -108,17 +108,69 @@ def progress(con, student: str, area: str = "") -> dict:
             "topics": topics}
 
 
+def _load_history(con, student):
+    row = con.execute("SELECT history FROM chats WHERE student = ?", (student,)).fetchone()
+    return json.loads(row["history"]) if row else []
+
+
+def _visible_turns(history):
+    if isinstance(history, dict):  # Groq chat completions format
+        return [
+            {"role": "model" if msg["role"] == "assistant" else "user", "text": msg["content"]}
+            for msg in history["messages"]
+            if msg["role"] in ("user", "assistant") and msg.get("content") and not msg.get("tool_calls")
+        ]
+    out = []
+    for turn in history:  # Gemini Content format used by existing installations
+        text = "".join(part.get("text", "") for part in turn.get("parts", []) if not part.get("thought"))
+        if text.strip() and turn.get("role") in ("user", "model"):
+            out.append({"role": turn["role"], "text": text})
+    return out
+
+
+def history(con, student):
+    return _visible_turns(_load_history(con, student))
+
+
 def chat(con, student: str, message: str) -> str:
     """One conversational turn; history (including tool calls) persists per student."""
     if not llm.available():
-        return "The assistant needs GEMINI_API_KEY in .env."
+        return f"The assistant needs {llm.key_name()}."
+    stored = _load_history(con, student)
+    system = SYSTEM.format(areas=", ".join(nlp.areas()))
+    tools = make_tools(con, student)
+    if config.LLM_PROVIDER == "groq":
+        from papermind import groq_provider
+
+        if isinstance(stored, dict):
+            messages = stored["messages"]
+        else:
+            messages = [
+                {"role": "assistant" if turn["role"] == "model" else "user", "content": turn["text"]}
+                for turn in _visible_turns(stored)
+            ]
+        starts = [i for i, msg in enumerate(messages) if msg["role"] == "user"]
+        reply, messages = groq_provider.chat(system, messages[starts[-12]:] if len(starts) >= 12 else messages,
+                                             message, tools)
+        updated = {"messages": messages}
+    else:
+        reply, updated = _gemini_chat(system, stored, message, tools)
+    con.execute("INSERT INTO chats (student, history, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) "
+                "ON CONFLICT(student) DO UPDATE SET history = excluded.history, updated_at = CURRENT_TIMESTAMP",
+                (student, json.dumps(updated)))
+    con.commit()
+    return reply
+
+
+def _gemini_chat(system, stored, message, tools):
     from google.genai import errors, types
 
-    row = con.execute("SELECT history FROM chats WHERE student = ?", (student,)).fetchone()
-    history = [types.Content.model_validate(c) for c in json.loads(row["history"])] if row else []
+    if isinstance(stored, dict):
+        stored = [{"role": turn["role"], "parts": [{"text": turn["text"]}]} for turn in _visible_turns(stored)]
+    history = [types.Content.model_validate(c) for c in stored]
     cfg = types.GenerateContentConfig(
-        system_instruction=SYSTEM.format(areas=", ".join(nlp.areas())),
-        tools=make_tools(con, student),
+        system_instruction=system,
+        tools=tools,
         automatic_function_calling=types.AutomaticFunctionCallingConfig(maximum_remote_calls=8),
         thinking_config=types.ThinkingConfig(thinking_level="LOW"),
         temperature=0.6,
@@ -141,12 +193,7 @@ def chat(con, student: str, message: str) -> str:
         if last is not None:
             raise llm.provider_error(last) from last
         raise llm.LLMUnavailable("Daily Gemini quota used up on every configured model.")
-    hist = [c.model_dump(mode="json", exclude_none=True) for c in session.get_history(curated=True)]
-    con.execute("INSERT INTO chats (student, history, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) "
-                "ON CONFLICT(student) DO UPDATE SET history = excluded.history, updated_at = CURRENT_TIMESTAMP",
-                (student, json.dumps(hist)))
-    con.commit()
-    return reply
+    return reply, [c.model_dump(mode="json", exclude_none=True) for c in session.get_history(curated=True)]
 
 
 def reset(con, student: str) -> None:

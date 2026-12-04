@@ -19,7 +19,7 @@ con = db.connect()
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "llm": llm.available(), "areas": nlp.areas()}
+    return {"ok": True, "llm": llm.available(), "provider": llm.provider_name(), "areas": nlp.areas()}
 
 
 @app.get("/api/papers")
@@ -151,13 +151,9 @@ def progress(student: str = "me", area: str = ""):
 @app.get("/api/chat")
 def chat_history(student: str = "me"):
     """Plain user/model text turns (tool calls omitted) for redisplaying a conversation."""
-    row = con.execute("SELECT history FROM chats WHERE student = ?", (student,)).fetchone()
-    out = []
-    for c in json.loads(row["history"]) if row else []:
-        text = "".join(p.get("text", "") for p in c.get("parts", []) if not p.get("thought"))
-        if text.strip() and c.get("role") in ("user", "model"):
-            out.append({"role": c["role"], "text": text})
-    return out
+    from papermind import assistant
+
+    return assistant.history(con, student)
 
 
 @app.delete("/api/chat")
